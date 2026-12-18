@@ -1,5 +1,9 @@
 import { NO_MATERIAL, type Material } from '@/data/materials';
-import { computeElectronCaptureAnionFraction, getPhaseBoundariesC } from '@/lib/thermodynamics';
+import {
+  computeChargeBalanceRatios,
+  computeElectronCaptureAnionFraction,
+  getPhaseBoundariesC,
+} from '@/lib/thermodynamics';
 import { ATM_IN_PA } from '@/lib/units';
 import { BOX_HALF_SIZE, MAX_PARCEL_COUNT, type SimulationState } from '../SimulationState';
 import { gaussianRandom, type RngFn } from '../simulationUtils';
@@ -27,6 +31,7 @@ export class MaterialSetupModule {
     this.state.shapeSeed = Math.floor(this.rng() * 100000) + 1;
     this.state.solidSpinX = 0;
     this.state.solidSpinZ = 0;
+    this.state.airTempC = this.state.targetTempC;
 
     if (material.id === NO_MATERIAL.id || !material.properties) {
       return;
@@ -63,8 +68,9 @@ export class MaterialSetupModule {
                 Math.max(100, bounds.dissociationFullC - bounds.dissociationStartC)
             );
 
+    const ionDegree = Math.max(0, Math.min(1, initialPhase - 2.0));
     const anionFraction =
-      initialPhase > 2.05
+      initialPhase > 2.02
         ? computeElectronCaptureAnionFraction(
             props.electronAffinityEv,
             props.maxAnionFraction,
@@ -73,6 +79,7 @@ export class MaterialSetupModule {
             bounds.plasmaStartC
           )
         : 0;
+    const { cationRatio, anionRatio } = computeChargeBalanceRatios(ionDegree, anionFraction);
 
     const side = Math.round(Math.cbrt(MAX_PARCEL_COUNT));
     const spacing = 0.115;
@@ -133,8 +140,15 @@ export class MaterialSetupModule {
           this.state.latentProgress[idx] = initialPhase >= 2 ? Math.max(0, initialPhase - 2) : 0;
           this.state.wallStick[idx] = 0;
 
-          if (initialPhase > 2.08) {
-            this.state.chargeState[idx] = this.state.chargeAffinityRoll[idx] < anionFraction ? -1 : 1;
+          if (initialPhase > 2.02) {
+            const roll = this.state.chargeAffinityRoll[idx];
+            if (roll < anionRatio) {
+              this.state.chargeState[idx] = -1;
+            } else if (roll < anionRatio + cationRatio) {
+              this.state.chargeState[idx] = 1;
+            } else {
+              this.state.chargeState[idx] = 0;
+            }
           } else {
             this.state.chargeState[idx] = 0;
           }

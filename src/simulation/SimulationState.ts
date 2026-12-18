@@ -1,6 +1,7 @@
 import { NO_MATERIAL, type Material } from '@/data/materials';
 import { DEFAULT_PRESSURE_PA, DEFAULT_TEMPERATURE_C } from '@/lib/units';
 import type { BoxOrientation, QualityLevel, WallAdhesionTrace } from '@/types/lab';
+import { SimulationClock } from './SimulationClock';
 import { SpatialHashGrid } from './SpatialHashGrid';
 import type { RngFn } from './simulationUtils';
 
@@ -15,10 +16,6 @@ export const QUALITY_COUNTS: Record<QualityLevel, number> = {
   low: 216,    // 6x6x6
 };
 
-/**
- * Lista única y exhaustiva de todos los arreglos tipados por parcela que deben
- * copiarse al expandir el número de parcelas activas en setQuality().
- */
 export const PARCEL_BUFFER_KEYS = [
   'posX',
   'posY',
@@ -39,11 +36,6 @@ export const PARCEL_BUFFER_KEYS = [
 
 export type ParcelBufferKey = (typeof PARCEL_BUFFER_KEYS)[number];
 
-/**
- * Estado compartido del motor físico.
- * Las referencias a los arreglos tipados y a wallTraces son readonly:
- * nunca se reasignan, únicamente se mutan in situ para preservar los enlaces con las escenas 3D.
- */
 export interface SimulationState {
   readonly posX: Float32Array;
   readonly posY: Float32Array;
@@ -77,9 +69,11 @@ export interface SimulationState {
 
   readonly wallTraces: WallAdhesionTrace[];
   readonly grid: SpatialHashGrid;
+  readonly clock: SimulationClock;
 
   material: Material;
   targetTempC: number;
+  airTempC: number;
   pressurePa: number;
   quality: QualityLevel;
   activeCount: number;
@@ -88,6 +82,8 @@ export interface SimulationState {
   gravityLocalX: number;
   gravityLocalY: number;
   gravityLocalZ: number;
+  isLeveling: boolean;
+  isPaused: boolean;
 
   solidCenterX: number;
   solidCenterY: number;
@@ -142,9 +138,11 @@ export function createSimulationState(rng: RngFn = Math.random): SimulationState
 
     wallTraces: [],
     grid: new SpatialHashGrid(8, BOX_HALF_SIZE, MAX_PARCEL_COUNT),
+    clock: new SimulationClock(),
 
     material: NO_MATERIAL,
     targetTempC: DEFAULT_TEMPERATURE_C,
+    airTempC: DEFAULT_TEMPERATURE_C,
     pressurePa: DEFAULT_PRESSURE_PA,
     quality: 'high',
     activeCount: QUALITY_COUNTS.high,
@@ -153,6 +151,8 @@ export function createSimulationState(rng: RngFn = Math.random): SimulationState
     gravityLocalX: 0,
     gravityLocalY: -9.81,
     gravityLocalZ: 0,
+    isLeveling: false,
+    isPaused: false,
 
     solidCenterX: 0,
     solidCenterY: -0.5,

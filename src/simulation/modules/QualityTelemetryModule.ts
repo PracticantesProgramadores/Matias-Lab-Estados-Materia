@@ -1,8 +1,11 @@
 import { NO_MATERIAL } from '@/data/materials';
 import {
   computeAirDensityKgM3,
+  computeAirIonizationState,
   computeBlackbodyEmission,
+  computeChargeBalanceRatios,
   computeGasDensityKgM3,
+  getPhaseBoundariesC,
 } from '@/lib/thermodynamics';
 import { ATM_IN_PA } from '@/lib/units';
 import type { MatterState, QualityLevel, SimulationTelemetry } from '@/types/lab';
@@ -14,10 +17,6 @@ import {
 } from '../SimulationState';
 import type { RngFn } from '../simulationUtils';
 
-/**
- * Gestiona la resolución de parcelas por nivel de calidad (copiando todos los
- * buffers definidos en PARCEL_BUFFER_KEYS) y calcula la telemetría termodinámica.
- */
 export class QualityTelemetryModule {
   private readonly state: SimulationState;
   private readonly rng: RngFn;
@@ -58,7 +57,8 @@ export class QualityTelemetryModule {
 
   public getTelemetry(): SimulationTelemetry {
     const pressureAtm = this.state.pressurePa / ATM_IN_PA;
-    const airDensityKgM3 = computeAirDensityKgM3(this.state.targetTempC, this.state.pressurePa);
+    const airTempC = this.state.airTempC;
+    const airDensityKgM3 = computeAirDensityKgM3(airTempC, this.state.pressurePa);
 
     let airIonAcc = 0;
     for (let a = 0; a < AIR_MOLECULE_COUNT; a++) {
@@ -67,30 +67,36 @@ export class QualityTelemetryModule {
     const airIonizationFraction = airIonAcc / AIR_MOLECULE_COUNT;
 
     if (this.state.material.id === NO_MATERIAL.id || !this.state.material.properties) {
+      const airPlasma = computeAirIonizationState(airTempC, pressureAtm);
+      const airCharges = computeChargeBalanceRatios(
+        airIonizationFraction,
+        airPlasma.anionFraction
+      );
       return {
         primaryState: airIonizationFraction > 0.35 ? 'plasma' : 'gas',
         solidRatio: 0,
         liquidRatio: 0,
         gasRatio: 1 - airIonizationFraction,
         plasmaRatio: airIonizationFraction,
-        temperatureK: this.state.targetTempC + 273.15,
+        temperatureK: airTempC + 273.15,
         pressureAtm,
         incandescenceColor: null,
         incandescenceIntensity: 0,
-        averageTempC: this.state.targetTempC,
+        averageTempC: airTempC,
         airDensityKgM3,
         gasDensityKgM3: airDensityKgM3,
         ionizationFraction: airIonizationFraction,
         dissociationFraction: airIonizationFraction,
-        cationRatio: airIonizationFraction * 0.88,
-        anionRatio: airIonizationFraction * 0.12,
-        freeElectronRatio: airIonizationFraction * 0.76,
+        cationRatio: airCharges.cationRatio,
+        anionRatio: airCharges.anionRatio,
+        freeElectronRatio: airCharges.freeElectronRatio,
         airIonizationFraction,
         activeParcelCount: 0,
         hasDroppedIn: true,
       };
     }
 
+    const bounds = getPhaseBoundariesC(this.state.material, pressureAtm);
     const count = this.state.activeCount;
     let solidAcc = 0;
     let liquidAcc = 0;
@@ -109,7 +115,16 @@ export class QualityTelemetryModule {
       if (this.state.chargeState[i] === 1) cationCount++;
       else if (this.state.chargeState[i] === -1) anionCount++;
 
-      if (phi <= 1.0) {
+      if (bounds.sublimatesDirectly) {
+        // Por debajo del punto triple (P < 5,11 atm en CO2) no existe fase líquida
+        if (phi <= 2.0) {
+          solidAcc += 1 - phi * 0.5;
+          gasAcc += phi * 0.5;
+        } else {
+          gasAcc += 3 - phi;
+          plasmaAcc += phi - 2;
+        }
+      } else if (phi <= 1.0) {
         solidAcc += 1 - phi;
         liquidAcc += phi;
       } else if (phi <= 2.0) {

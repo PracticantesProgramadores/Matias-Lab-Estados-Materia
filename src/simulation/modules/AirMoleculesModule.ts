@@ -1,12 +1,13 @@
-import { computeAirIonizationState } from '@/lib/thermodynamics';
+// src/simulation/modules/AirMoleculesModule.ts
+import {
+  computeAirIonizationState,
+  computeChargeBalanceRatios,
+  stepThermalRelaxation,
+} from '@/lib/thermodynamics';
 import { ATM_IN_PA } from '@/lib/units';
 import { AIR_MOLECULE_COUNT, BOX_HALF_SIZE, type SimulationState } from '../SimulationState';
 import { gaussianRandom, type RngFn } from '../simulationUtils';
 
-/**
- * Gestiona las moléculas del aire de fondo (N2 / O2) dentro de la cámara:
- * inicialización espacial, agitación térmica, ionización y captura de electrones (O-).
- */
 export class AirMoleculesModule {
   private readonly state: SimulationState;
   private readonly rng: RngFn;
@@ -30,10 +31,21 @@ export class AirMoleculesModule {
     }
   }
 
-  public step(dt: number): void {
+  public step(): void {
+    const dt = this.state.clock.deltaSeconds;
+    if (dt <= 0) return;
+
     const pressureAtm = this.state.pressurePa / ATM_IN_PA;
-    const tempK = Math.max(10, this.state.targetTempC + 273.15);
-    const airPlasma = computeAirIonizationState(this.state.targetTempC, pressureAtm);
+    const airRelaxRate = 1.65 + 0.45 * Math.sqrt(Math.max(0.01, pressureAtm));
+    this.state.airTempC = stepThermalRelaxation(
+      this.state.airTempC,
+      this.state.targetTempC,
+      airRelaxRate,
+      dt
+    );
+
+    const tempK = Math.max(10, this.state.airTempC + 273.15);
+    const airPlasma = computeAirIonizationState(this.state.airTempC, pressureAtm);
     const speedScale = Math.sqrt(tempK / 293.15) * (0.85 + airPlasma.ionization * 0.75);
     const bound = BOX_HALF_SIZE - 0.05;
 
@@ -41,9 +53,20 @@ export class AirMoleculesModule {
       this.state.airIonization[i] +=
         (airPlasma.ionization - this.state.airIonization[i]) * Math.min(1, dt * 3.0);
 
-      if (this.state.airIonization[i] > 0.12) {
-        this.state.airChargeState[i] =
-          this.state.airAffinityRoll[i] < airPlasma.anionFraction ? -1 : 1;
+      const ion = this.state.airIonization[i];
+      if (ion > 0.03) {
+        const { cationRatio, anionRatio } = computeChargeBalanceRatios(
+          ion,
+          airPlasma.anionFraction
+        );
+        const roll = this.state.airAffinityRoll[i];
+        if (roll < anionRatio) {
+          this.state.airChargeState[i] = -1;
+        } else if (roll < anionRatio + cationRatio) {
+          this.state.airChargeState[i] = 1;
+        } else {
+          this.state.airChargeState[i] = 0;
+        }
       } else {
         this.state.airChargeState[i] = 0;
       }

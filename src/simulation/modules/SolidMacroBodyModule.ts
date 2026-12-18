@@ -1,11 +1,8 @@
+// src/simulation/modules/SolidMacroBodyModule.ts
+import { getPhaseBoundariesC } from '@/lib/thermodynamics';
+import { ATM_IN_PA } from '@/lib/units';
 import { BOX_HALF_SIZE, type SimulationState } from '../SimulationState';
 
-/**
- * Integra la dinámica rígida del bloque sólido macroscópico:
- * animación de caída inicial, lubricación por fusión basal, fricción
- * estática/cinética en plano inclinado, rotación por rodadura y
- * colisión contra las 6 paredes interiores de la caja.
- */
 export class SolidMacroBodyModule {
   private readonly state: SimulationState;
 
@@ -13,10 +10,14 @@ export class SolidMacroBodyModule {
     this.state = state;
   }
 
-  public step(dt: number): void {
+  public step(): void {
     const props = this.state.material.properties;
     if (!props) return;
 
+    const dt = this.state.clock.deltaSeconds;
+    if (dt <= 0) return;
+
+    const bounds = getPhaseBoundariesC(this.state.material, this.state.pressurePa / ATM_IN_PA);
     const count = this.state.activeCount;
 
     let solidSum = 0;
@@ -24,16 +25,24 @@ export class SolidMacroBodyModule {
     let bottomCount = 0;
 
     for (let i = 0; i < count; i++) {
-      const isSolid = Math.max(0, 1 - this.state.phaseValue[i]);
+      const phi = this.state.phaseValue[i];
+      const isSolid = bounds.sublimatesDirectly
+        ? Math.max(0, 1 - phi * 0.5)
+        : Math.max(0, 1 - phi);
       solidSum += isSolid;
-      if (this.state.posY[i] < this.state.solidCenterY - 0.15) {
-        bottomLiquidSum += Math.max(0, 1 - Math.abs(this.state.phaseValue[i] - 1));
+      if (!bounds.sublimatesDirectly && this.state.posY[i] < this.state.solidCenterY - 0.15) {
+        bottomLiquidSum += Math.max(0, 1 - Math.abs(phi - 1));
         bottomCount++;
       }
     }
 
     const avgSolid = solidSum / count;
-    if (avgSolid < 0.08) return;
+    if (avgSolid < 0.08) {
+      this.state.solidVelX = 0;
+      this.state.solidVelY = 0;
+      this.state.solidVelZ = 0;
+      return;
+    }
 
     if (this.state.dropProgress < 1) {
       this.state.dropProgress = Math.min(1, this.state.dropProgress + dt * 2.4);
@@ -64,8 +73,11 @@ export class SolidMacroBodyModule {
     this.state.solidCenterY += this.state.solidVelY * dt;
     this.state.solidCenterZ += this.state.solidVelZ * dt;
 
-    this.state.solidSpinZ -= this.state.solidVelX * dt * 1.2;
-    this.state.solidSpinX += this.state.solidVelZ * dt * 1.2;
+    const tangentialSpeed = Math.hypot(this.state.solidVelX, this.state.solidVelZ);
+    if (tangentialSpeed > 0.005) {
+      this.state.solidSpinZ -= this.state.solidVelX * dt * 1.2;
+      this.state.solidSpinX += this.state.solidVelZ * dt * 1.2;
+    }
 
     const blockRadius = 0.44 * Math.cbrt(Math.max(0.15, avgSolid));
     const limit = BOX_HALF_SIZE - blockRadius;

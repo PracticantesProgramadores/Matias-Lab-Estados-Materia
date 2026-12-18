@@ -8,6 +8,12 @@ export const AIR_PLASMA_START_C = 9200;
 export const AIR_PLASMA_FULL_C = 18500;
 export const AIR_OXYGEN_EA_EV = 1.46;
 
+/**
+ * Fracción residual de estratificación barométrica por masa molar en equilibrio
+ * isotérmico (6 % del contraste de densidad masa-molar).
+ */
+export const ISOTHERMAL_MOLAR_STRATIFICATION_WEIGHT = 0.06;
+
 export interface PhaseBoundariesC {
   sublimatesDirectly: boolean;
   meltingC: number;
@@ -19,9 +25,36 @@ export interface PhaseBoundariesC {
   plasmaFullC: number;
 }
 
+export interface ChargeBalanceRatios {
+  cationRatio: number;
+  anionRatio: number;
+  freeElectronRatio: number;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(1e-6, edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Evoluciona gradualmente una temperatura local o del aire hacia la temperatura
+ * objetivo mediante relajación exponencial de primer orden.
+ */
+export function stepThermalRelaxation(
+  currentTempC: number,
+  targetTempC: number,
+  ratePerSec: number,
+  dt: number
+): number {
+  const alpha = 1 - Math.exp(-Math.max(0, ratePerSec) * Math.max(0, dt));
+  return currentTempC + (targetTempC - currentTempC) * alpha;
+}
+
 /**
  * Calcula las fronteras de transición de fase y disociación térmica (en °C)
- * según la presión (atm), aplicando Clausius-Clapeyron y el punto triple.
+ * según la presión (atm). Para compuestos con P_triple > 1 atm (como el CO2:
+ * punto triple en 5,11 atm y -56,6 °C; sublimación a 1 atm en -78,5 °C),
+ * construye la curva de Clausius-Clapeyron exacta para sublimación y deposición.
  */
 export function getPhaseBoundariesC(material: Material, pressureAtm: number): PhaseBoundariesC {
   const props = material.properties;
@@ -39,18 +72,45 @@ export function getPhaseBoundariesC(material: Material, pressureAtm: number): Ph
   }
 
   const clampedAtm = Math.max(0.0001, pressureAtm);
-  const sublimatesDirectly = clampedAtm < props.triplePointAtm;
+  const isCo2 = material.id === 'hielo-seco';
+  const tripleP = isCo2 ? 5.11 : Math.max(0.0001, props.triplePointAtm);
+  const tripleC = isCo2 ? -56.6 : props.triplePointC;
+  const sublimatesDirectly = clampedAtm < tripleP;
 
+  // Curva sólido-líquido por encima del punto triple
+  const refMeltP = Math.max(1, tripleP);
   const meltSlope = material.id === 'agua' ? -0.0075 : 0.025;
-  const meltingC = props.meltingPointC + (clampedAtm - 1) * meltSlope;
+  const baseMeltC = isCo2 ? tripleC : props.meltingPointC;
+  const meltingC = baseMeltC + (clampedAtm - refMeltP) * meltSlope;
 
-  const logPressureRatio = Math.log(clampedAtm);
-  const boilingC = Math.min(props.criticalPointC, props.boilingPointC + logPressureRatio * 22.5);
+  // Curva líquido-vapor por encima del punto triple hasta el punto crítico
+  let boilingC: number;
+  if (tripleP > 1) {
+    const critP = isCo2
+      ? 72.8
+      : Math.max(tripleP * 1.1, props.criticalPressureAtm ?? tripleP * 10);
+    const critC = isCo2 ? 31.0 : props.criticalPointC;
+    const boilSlope = (critC - tripleC) / Math.log(critP / tripleP);
+    boilingC = Math.min(critC, tripleC + Math.log(clampedAtm / tripleP) * boilSlope);
+  } else {
+    boilingC = Math.min(props.criticalPointC, props.boilingPointC + Math.log(clampedAtm) * 22.5);
+  }
 
-  const baseSubC = props.sublimationPointC ?? props.triplePointC;
-  const sublimationC = baseSubC + Math.log(clampedAtm / Math.min(1, props.triplePointAtm)) * 14.0;
+  // Curva sólido-vapor (sublimación y deposición) mediante Clausius-Clapeyron:
+  // 1 / T_K(P) = 1 / T_triple,K - slope * ln(P / P_triple)
+  const tripleK = Math.max(1, tripleC + 273.15);
+  let sublimationC: number;
+  if (tripleP > 1.01) {
+    const refSubC = isCo2 ? -78.5 : (props.sublimationPointC ?? tripleC - 21.9);
+    const refSubK = Math.max(1, refSubC + 273.15);
+    const invSlope = (1 / refSubK - 1 / tripleK) / Math.log(tripleP / 1.0);
+    const invTK = 1 / tripleK - invSlope * Math.log(clampedAtm / tripleP);
+    sublimationC = 1 / Math.max(1e-4, invTK) - 273.15;
+  } else {
+    sublimationC = tripleC + Math.log(clampedAtm / tripleP) * 14.0;
+  }
 
-  // Desplazamiento por presión en disociación e ionización (principio de Le Chatelier / Saha)
+  // Desplazamiento por presión en disociación e ionización (Le Chatelier / Saha)
   const pressureShift = Math.log10(clampedAtm) * 450;
   const dissociationStartC = props.dissociationStartC + pressureShift * 0.6;
   const dissociationFullC = props.dissociationFullC + pressureShift * 0.6;
@@ -70,10 +130,38 @@ export function getPhaseBoundariesC(material: Material, pressureAtm: number): Ph
 }
 
 /**
- * Calcula la fracción de aniones generados por captura electrónica en el plasma
- * en función de la afinidad electrónica (eV), la presión (colisiones a 3 cuerpos)
- * y la temperatura (desprendimiento colisional a energía extrema).
+ * Calcula el factor adimensional de flotabilidad de un gas frente al aire:
+ * - Dominado por el contraste térmico local de densidad:
+ *   rho_gas(T_local) vs rho_gas(T_aire), generando hundimiento transitorio
+ *   ("efecto pseudolíquido") cuando el gas está frío respecto al aire y ascenso
+ *   cuando está más caliente.
+ * - Al igualarse T_local con T_aire, solo permanece una estratificación leve
+ *   por masa molar (6 %) que permite la mezcla por difusión y convección.
  */
+export function computeGasBuoyancyFactor(
+  molarMassKgMol: number,
+  localTempC: number,
+  airTempC: number,
+  pressurePa: number,
+  dissociationFraction = 0
+): number {
+  const effectiveMolarMass = molarMassKgMol / (1 + Math.max(0, dissociationFraction) * 0.45);
+  const rhoGasLocal = computeGasDensityKgM3(effectiveMolarMass, localTempC, pressurePa);
+  const rhoGasAtAirTemp = computeGasDensityKgM3(effectiveMolarMass, airTempC, pressurePa);
+  const rhoAirLocal = computeAirDensityKgM3(airTempC, pressurePa);
+
+  // Contraste térmico local de densidad: > 0 si el gas está más frío que el aire
+  const thermalContrast = 1 - rhoGasAtAirTemp / Math.max(1e-5, rhoGasLocal);
+
+  // Contraste isotérmico por diferencia de masa molar frente al aire (atenuado al 6 %)
+  const molarMassContrast = 1 - rhoAirLocal / Math.max(1e-5, rhoGasAtAirTemp);
+
+  const combined =
+    thermalContrast + ISOTHERMAL_MOLAR_STRATIFICATION_WEIGHT * molarMassContrast;
+
+  return Math.max(-1.8, Math.min(1.8, combined));
+}
+
 export function computeElectronCaptureAnionFraction(
   electronAffinityEv: number,
   maxAnionFraction: number,
@@ -85,25 +173,37 @@ export function computeElectronCaptureAnionFraction(
     return 0;
   }
 
-  // Factor de captura proporcional a la afinidad electrónica normalizada frente al Cloro (3.61 eV)
   const affinityWeight = Math.min(1, Math.max(0, electronAffinityEv / 3.61));
-
-  // A mayor presión aumentan las colisiones estabilizadoras de 3 cuerpos (A + e- + M -> A- + M)
   const pressureBoost = Math.pow(Math.max(0.05, pressureAtm), 0.22);
-
-  // A temperaturas muy por encima del umbral plasmático ocurre desprendimiento colisional
   const excessTemp = Math.max(0, tempC - plasmaStartC);
   const thermalDetachment = 1 / (1 + Math.pow(excessTemp / 9500, 1.4));
 
-  const fraction = maxAnionFraction * (0.45 + 0.55 * affinityWeight) * pressureBoost * thermalDetachment;
+  const fraction =
+    maxAnionFraction * (0.45 + 0.55 * affinityWeight) * pressureBoost * thermalDetachment;
   return Math.max(0, Math.min(0.48, fraction));
 }
 
-/**
- * Calcula el estado de ionización del aire de fondo (N2 / O2) dentro de la caja.
- * El nitrógeno tiene EA < 0, mientras que el oxígeno disociado (EA = 1.46 eV)
- * captura una fracción moderada de electrones formando O-.
- */
+export function computeChargeBalanceRatios(
+  ionizationFraction: number,
+  anionCaptureFraction: number
+): ChargeBalanceRatios {
+  const ion = Math.max(0, Math.min(1, ionizationFraction));
+  if (ion <= 1e-4) {
+    return { cationRatio: 0, anionRatio: 0, freeElectronRatio: 0 };
+  }
+
+  const capture = Math.max(0, Math.min(0.48, anionCaptureFraction));
+  const cationRatio = ion * (1 - capture * 0.5);
+  const anionRatio = ion * capture * 0.5;
+  const freeElectronRatio = Math.max(0, cationRatio - anionRatio);
+
+  return {
+    cationRatio,
+    anionRatio,
+    freeElectronRatio,
+  };
+}
+
 export function computeAirIonizationState(
   tempC: number,
   pressureAtm: number
@@ -116,7 +216,8 @@ export function computeAirIonizationState(
     return { ionization: 0, anionFraction: 0 };
   }
 
-  const ionization = Math.min(1, (tempC - startC) / Math.max(500, fullC - startC));
+  const linearIon = Math.min(1, (tempC - startC) / Math.max(500, fullC - startC));
+  const ionization = smoothstep(0, 1, linearIon);
   const anionFraction = computeElectronCaptureAnionFraction(
     AIR_OXYGEN_EA_EV,
     0.16,
@@ -134,7 +235,11 @@ export function computeAirDensityKgM3(tempC: number, pressurePa: number): number
   return (safeP * AIR_MOLAR_MASS_KG_MOL) / (GAS_CONSTANT_R * tempK);
 }
 
-export function computeGasDensityKgM3(molarMassKgMol: number, localTempC: number, pressurePa: number): number {
+export function computeGasDensityKgM3(
+  molarMassKgMol: number,
+  localTempC: number,
+  pressurePa: number
+): number {
   const tempK = Math.max(1, localTempC + 273.15);
   const safeP = Math.max(100, pressurePa);
   return (safeP * molarMassKgMol) / (GAS_CONSTANT_R * tempK);
@@ -194,7 +299,10 @@ export function computePlasmaSpectralEmission(
   const baseG = Math.pow(Math.max(0, g * factor), 0.8);
   const baseB = Math.pow(Math.max(0, b * factor), 0.8);
 
-  const pressureNorm = Math.max(0, Math.min(1, Math.log10(Math.max(0.01, pressureAtm) / 0.01) / 3));
+  const pressureNorm = Math.max(
+    0,
+    Math.min(1, Math.log10(Math.max(0.01, pressureAtm) / 0.01) / 3)
+  );
   const coreWhiten = 0.28 + pressureNorm * 0.48;
   const haloWhiten = pressureNorm * 0.25;
 
@@ -225,45 +333,54 @@ export function computeBlackbodyEmission(tempC: number): { color: string; intens
   if (tempC < 525) return null;
 
   const tempK = tempC + 273.15;
-  const intensity = Math.min(1, Math.pow((tempC - 525) / 2800, 0.85));
+  const intensity = Math.min(1, Math.pow((tempC - 525) / 2600, 0.82));
 
   const scaledT = tempK / 100;
-  let r: number;
-  let g: number;
-  let b: number;
+  let planckR: number;
+  let planckG: number;
+  let planckB: number;
 
   if (scaledT <= 66) {
-    r = 255;
-    g = Math.max(0, Math.min(255, 99.4708025861 * Math.log(Math.max(1, scaledT)) - 161.1195681661));
+    planckR = 255;
+    planckG = Math.max(
+      0,
+      Math.min(255, 99.4708025861 * Math.log(Math.max(1, scaledT)) - 161.1195681661)
+    );
   } else {
-    r = Math.max(0, Math.min(255, 329.698727446 * Math.pow(scaledT - 60, -0.1332047592)));
-    g = Math.max(0, Math.min(255, 288.1221695283 * Math.pow(scaledT - 60, -0.0755148492)));
+    planckR = Math.max(0, Math.min(255, 329.698727446 * Math.pow(scaledT - 60, -0.1332047592)));
+    planckG = Math.max(0, Math.min(255, 288.1221695283 * Math.pow(scaledT - 60, -0.0755148492)));
   }
 
   if (scaledT >= 66) {
-    b = 255;
+    planckB = 255;
   } else if (scaledT <= 19) {
-    b = 0;
+    planckB = 0;
   } else {
-    b = Math.max(0, Math.min(255, 138.5177312231 * Math.log(Math.max(1, scaledT - 10)) - 305.0447927307));
+    planckB = Math.max(
+      0,
+      Math.min(255, 138.5177312231 * Math.log(Math.max(1, scaledT - 10)) - 305.0447927307)
+    );
   }
 
-  if (tempC < 950) {
-    const cherryFactor = Math.min(1, (tempC - 525) / 425);
-    r = Math.round(140 + 115 * cherryFactor);
-    g = Math.round(12 * cherryFactor * cherryFactor);
-    b = 0;
-  } else {
-    r = Math.round(r);
-    g = Math.round(g);
-    b = Math.round(b);
-  }
+  const cherryFactor = Math.min(1, (tempC - 525) / 425);
+  const draperR = 140 + 115 * cherryFactor;
+  const draperG = 14 * cherryFactor * cherryFactor;
+  const draperB = 0;
+
+  const blend = smoothstep(820, 1080, tempC);
+  const r = Math.round(draperR + (planckR - draperR) * blend);
+  const g = Math.round(draperG + (planckG - draperG) * blend);
+  const b = Math.round(draperB + (planckB - draperB) * blend);
 
   const hex = `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
   return { color: hex, intensity };
 }
 
-export function calculateTargetPhaseState(material: Material, tempC: number, pressurePa: number): PhaseRatioState {
+export function calculateTargetPhaseState(
+  material: Material,
+  tempC: number,
+  pressurePa: number
+): PhaseRatioState {
   const pressureAtm = Math.max(0.0001, pressurePa / ATM_IN_PA);
   const tempK = tempC + 273.15;
 
@@ -348,7 +465,11 @@ export function calculateTargetPhaseState(material: Material, tempC: number, pre
   };
 }
 
-export function lerpPhaseState(current: PhaseRatioState, target: PhaseRatioState, speed: number): PhaseRatioState {
+export function lerpPhaseState(
+  current: PhaseRatioState,
+  target: PhaseRatioState,
+  speed: number
+): PhaseRatioState {
   return {
     ...target,
     solidRatio: current.solidRatio + (target.solidRatio - current.solidRatio) * speed,
@@ -356,7 +477,8 @@ export function lerpPhaseState(current: PhaseRatioState, target: PhaseRatioState
     gasRatio: current.gasRatio + (target.gasRatio - current.gasRatio) * speed,
     plasmaRatio: current.plasmaRatio + (target.plasmaRatio - current.plasmaRatio) * speed,
     incandescenceIntensity:
-      current.incandescenceIntensity + (target.incandescenceIntensity - current.incandescenceIntensity) * speed,
+      current.incandescenceIntensity +
+      (target.incandescenceIntensity - current.incandescenceIntensity) * speed,
   };
 }
 

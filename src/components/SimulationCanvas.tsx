@@ -1,17 +1,23 @@
-import { Canvas, useFrame } from '@react-three/fiber';
-import { PerspectiveCamera } from '@react-three/drei';
-import { Box, Compass, Eye, RotateCcw } from 'lucide-react';
-import { Suspense, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
+import { OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
 import { NO_MATERIAL, type Material } from '@/data/materials';
 import { MatterSimulationEngine } from '@/simulation/MatterSimulationEngine';
-import type { BoxOrientation, SimulationTelemetry, ViewMode } from '@/types/lab';
+import type { SimulationTelemetry, ViewMode } from '@/types/lab';
 import LaboratoryBox, { OverheadLamp } from './canvas/LaboratoryBox';
-import MacroScene from './canvas/MacroScene';
+import { MacroScene } from './canvas/MacroScene';
 import NanoLensOverlay from './canvas/NanoLensOverlay';
-import NanoScene from './canvas/NanoScene';
+import { NanoScene } from './canvas/NanoScene';
 
-interface SimulationCanvasProps {
+const ORIGIN_VEC = new THREE.Vector3(0, 0, 0);
+const FAR_CAMERA_POS = new THREE.Vector3(0, 0.9, 4.95);
+const NEAR_CAMERA_POS = new THREE.Vector3(0, 0.34, 3.18);
+const ZOOM_THRESHOLD_DISTANCE = 3.65;
+const ZOOMED_MAX_DISTANCE = 3.35;
+const ZOOMED_MIN_DISTANCE = 2.45;
+
+export interface SimulationCanvasProps {
   material: Material;
   temperatureC: number;
   pressurePa: number;
@@ -21,124 +27,82 @@ interface SimulationCanvasProps {
   onReset: () => void;
 }
 
-const DISTANT_CAM_POS = new THREE.Vector3(0, 1.15, 6.2);
-const DISTANT_CAM_TARGET = new THREE.Vector3(0, 0.25, 0);
-
-const ZOOMED_MACRO_CAM_POS = new THREE.Vector3(0, 0.06, 2.95);
-const ZOOMED_NANO_CAM_POS = new THREE.Vector3(0, 0.02, 2.48);
-const ZOOMED_CAM_TARGET = new THREE.Vector3(0, 0, 0);
-
-const MAX_TILT_RAD = Math.PI / 4; // ±45° (90° de recorrido total)
-
-function clampTilt(rad: number): number {
-  return Math.max(-MAX_TILT_RAD, Math.min(MAX_TILT_RAD, rad));
-}
-
-function radToDeg(rad: number): number {
-  return Math.round((rad * 180) / Math.PI);
-}
-
 interface SceneControllerProps {
   engine: MatterSimulationEngine;
-  material: Material;
   viewMode: ViewMode;
   isZoomedIn: boolean;
-  temperatureC: number;
-  orientation: BoxOrientation;
-  onBoxClick: () => void;
-  onBoxHoverChange: (hovered: boolean) => void;
+  zoomTargetRef: React.MutableRefObject<THREE.Vector3 | null>;
+  controlsRef: React.RefObject<ComponentRef<typeof OrbitControls> | null>;
   onTelemetrySample: (telemetry: SimulationTelemetry) => void;
+  onZoomLocked: () => void;
+  onOrientationChange: (rollZ: number, pitchX: number) => void;
 }
 
 function SceneController({
   engine,
-  material,
   viewMode,
   isZoomedIn,
-  temperatureC,
-  orientation,
-  onBoxClick,
-  onBoxHoverChange,
+  zoomTargetRef,
+  controlsRef,
   onTelemetrySample,
+  onZoomLocked,
+  onOrientationChange,
 }: SceneControllerProps) {
-  const cameraRef = useRef<THREE.PerspectiveCamera>(null);
-  const boxGroupRef = useRef<THREE.Group>(null);
-  const currentLookAt = useRef(DISTANT_CAM_TARGET.clone());
-  const telemetryTimerRef = useRef(0);
+  const { camera } = useThree();
+  const telemetryAccRef = useRef(0);
+  const lastViewModeRef = useRef<ViewMode>(viewMode);
+
+  // Al entrar en vista nano, emite una muestra inmediata para la leyenda
+  useEffect(() => {
+    if (viewMode === 'nano' && lastViewModeRef.current !== 'nano') {
+      onTelemetrySample(engine.getTelemetry());
+      telemetryAccRef.current = 0;
+    }
+    lastViewModeRef.current = viewMode;
+  }, [engine, onTelemetrySample, viewMode]);
 
   useFrame((_, delta) => {
     engine.step(delta);
 
-    telemetryTimerRef.current += delta;
-    if (telemetryTimerRef.current >= 0.1) {
-      telemetryTimerRef.current = 0;
-      onTelemetrySample(engine.getTelemetry());
+    // Transición suave de acercamiento al hacer clic en la caja o elegir compuesto
+    const target = zoomTargetRef.current;
+    if (target) {
+      camera.position.lerp(target, Math.min(1, delta * 6.5));
+      if (controlsRef.current) {
+        controlsRef.current.target.lerp(ORIGIN_VEC, Math.min(1, delta * 8));
+        controlsRef.current.update();
+      }
+      if (camera.position.distanceTo(target) < 0.025) {
+        camera.position.copy(target);
+        zoomTargetRef.current = null;
+        if (!isZoomedIn) {
+          onZoomLocked();
+        }
+      }
     }
 
-    if (cameraRef.current) {
-      const targetPos = !isZoomedIn
-        ? DISTANT_CAM_POS
-        : viewMode === 'nano'
-          ? ZOOMED_NANO_CAM_POS
-          : ZOOMED_MACRO_CAM_POS;
-      const targetLook = isZoomedIn ? ZOOMED_CAM_TARGET : DISTANT_CAM_TARGET;
-      const lerpAlpha = 1 - Math.exp(-5.5 * Math.min(0.05, delta));
-
-      cameraRef.current.position.lerp(targetPos, lerpAlpha);
-      currentLookAt.current.lerp(targetLook, lerpAlpha);
-      cameraRef.current.lookAt(currentLookAt.current);
+    // Una vez cruzado el umbral de acercamiento, se bloquea para no volver a alejarse
+    if (!isZoomedIn && camera.position.length() <= ZOOM_THRESHOLD_DISTANCE) {
+      onZoomLocked();
     }
 
-    if (boxGroupRef.current) {
-      const effectiveRoll = isZoomedIn ? orientation.rollZ : 0;
-      const effectivePitch = isZoomedIn ? orientation.pitchX : 0;
-      boxGroupRef.current.rotation.set(effectivePitch, 0, effectiveRoll);
+    const orient = engine.getOrientation();
+    onOrientationChange(orient.rollZ, orient.pitchX);
+
+    // #10: Suspende muestreo periódico a 10 Hz en vista macro cuando la leyenda nano está oculta
+    if (viewMode === 'nano') {
+      telemetryAccRef.current += delta;
+      if (telemetryAccRef.current >= 0.1) {
+        telemetryAccRef.current = 0;
+        onTelemetrySample(engine.getTelemetry());
+      }
     }
   });
 
-  return (
-    <>
-      <color attach="background" args={['#070a11']} />
-      <fog attach="fog" args={['#070a11', 8, 19]} />
-
-      <PerspectiveCamera
-        ref={cameraRef}
-        makeDefault
-        position={[DISTANT_CAM_POS.x, DISTANT_CAM_POS.y, DISTANT_CAM_POS.z]}
-        fov={42}
-      />
-
-      <ambientLight intensity={isZoomedIn ? 0.34 : 0.14} color="#cbd5e1" />
-      <OverheadLamp isZoomedIn={isZoomedIn} />
-
-      {isZoomedIn && (
-        <pointLight position={[0, 0.3, 2.2]} intensity={1.8} distance={5} decay={2} color="#e2e8f0" />
-      )}
-
-      <mesh position={[0, -1.25, 0]} receiveShadow>
-        <cylinderGeometry args={[2.6, 2.9, 0.24, 36]} />
-        <meshStandardMaterial color="#0b101b" roughness={0.85} metalness={0.2} />
-      </mesh>
-
-      <group ref={boxGroupRef}>
-        <LaboratoryBox
-          isZoomedIn={isZoomedIn}
-          targetTempC={temperatureC}
-          onBoxClick={onBoxClick}
-          onBoxHoverChange={onBoxHoverChange}
-        />
-
-        {viewMode === 'macro' ? (
-          <MacroScene engine={engine} material={material} />
-        ) : (
-          <NanoScene engine={engine} material={material} />
-        )}
-      </group>
-    </>
-  );
+  return null;
 }
 
-export default function SimulationCanvas({
+export function SimulationCanvas({
   material,
   temperatureC,
   pressurePa,
@@ -147,209 +111,272 @@ export default function SimulationCanvas({
   pressureLabel,
   onReset,
 }: SimulationCanvasProps) {
-  const engineRef = useRef<MatterSimulationEngine | null>(null);
-  if (!engineRef.current) {
-    engineRef.current = new MatterSimulationEngine();
-  }
+  const engine = useMemo(() => new MatterSimulationEngine(), []);
+  const controlsRef = useRef<ComponentRef<typeof OrbitControls>>(null);
+  const zoomTargetRef = useRef<THREE.Vector3 | null>(null);
+  const isDraggingBoxRef = useRef(false);
+  const dragStartRef = useRef<{ x: number; y: number; rollZ: number; pitchX: number }>({
+    x: 0,
+    y: 0,
+    rollZ: 0,
+    pitchX: 0,
+  });
 
+  const [telemetry, setTelemetry] = useState<SimulationTelemetry>(() => engine.getTelemetry());
+  const [isPaused, setIsPaused] = useState<boolean>(() => engine.isPaused());
   const [isZoomedIn, setIsZoomedIn] = useState(false);
-  const [isHoveringBox, setIsHoveringBox] = useState(false);
-  const [isDragging, setIsDragging] = useState(false);
-  const [orientation, setOrientation] = useState<BoxOrientation>({ rollZ: 0, pitchX: 0 });
-  const [telemetry, setTelemetry] = useState<SimulationTelemetry>(() =>
-    engineRef.current!.getTelemetry()
-  );
+  const [isBoxHovered, setIsBoxHovered] = useState(false);
+  const [orientation, setOrientation] = useState(() => engine.getOrientation());
 
-  const dragStartRef = useRef<{ x: number; y: number; rollZ: number; pitchX: number } | null>(null);
-  const prevMaterialIdRef = useRef<string>(material.id);
+  const triggerZoomIn = useCallback(() => {
+    if (!isZoomedIn && !zoomTargetRef.current) {
+      zoomTargetRef.current = NEAR_CAMERA_POS.clone();
+    }
+  }, [isZoomedIn]);
+
+  const handleZoomLocked = useCallback(() => {
+    setIsZoomedIn(true);
+  }, []);
+
+  // Sincronización de condiciones y compuesto con el motor único compartido
+  useEffect(() => {
+    engine.setConditions(temperatureC, pressurePa);
+  }, [engine, temperatureC, pressurePa]);
 
   useEffect(() => {
-    engineRef.current?.setConditions(temperatureC, pressurePa);
-  }, [temperatureC, pressurePa]);
-
-  useEffect(() => {
-    if (prevMaterialIdRef.current !== material.id) {
-      prevMaterialIdRef.current = material.id;
-      engineRef.current?.setMaterial(material, true);
-
-      if (material.id !== NO_MATERIAL.id) {
-        setIsZoomedIn(true);
+    if (engine.getMaterial().id !== material.id) {
+      engine.setMaterial(material, true);
+      if (viewMode === 'nano') {
+        setTelemetry(engine.getTelemetry());
       }
     }
-  }, [material]);
+    if (material.id !== NO_MATERIAL.id) {
+      triggerZoomIn();
+    }
+  }, [engine, material, triggerZoomIn, viewMode]);
+
+  useEffect(() => {
+    document.body.style.cursor =
+      !isZoomedIn && isBoxHovered && viewMode === 'macro' ? 'pointer' : 'auto';
+    return () => {
+      document.body.style.cursor = 'auto';
+    };
+  }, [isBoxHovered, isZoomedIn, viewMode]);
+
+  const handleTogglePause = useCallback(() => {
+    const next = !engine.isPaused();
+    engine.setPaused(next);
+    setIsPaused(next);
+  }, [engine]);
+
+  const handleLevel = useCallback(() => {
+    if (!isZoomedIn || viewMode === 'nano') return;
+    engine.levelOrientation();
+  }, [engine, isZoomedIn, viewMode]);
+
+  const handleOrientationSync = useCallback((rollZ: number, pitchX: number) => {
+    setOrientation((prev) =>
+      Math.abs(prev.rollZ - rollZ) < 1e-4 && Math.abs(prev.pitchX - pitchX) < 1e-4
+        ? prev
+        : { rollZ, pitchX }
+    );
+  }, []);
 
   const canRotateBox = isZoomedIn && viewMode === 'macro';
+  const isAlreadyLeveled = Math.hypot(orientation.rollZ, orientation.pitchX) < 0.002;
+  const canLevel = canRotateBox && !isAlreadyLeveled;
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!canRotateBox) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setIsDragging(true);
-    dragStartRef.current = {
-      x: e.clientX,
-      y: e.clientY,
-      rollZ: orientation.rollZ,
-      pitchX: orientation.pitchX,
-    };
-  };
-
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!canRotateBox || !isDragging || !dragStartRef.current) return;
-
-    const sensitivity = 0.0065;
-    const dx = e.clientX - dragStartRef.current.x;
-    const dy = e.clientY - dragStartRef.current.y;
-
-    const nextRollZ = clampTilt(dragStartRef.current.rollZ - dx * sensitivity);
-    const nextPitchX = clampTilt(dragStartRef.current.pitchX + dy * sensitivity);
-
-    const nextOrientation = { rollZ: nextRollZ, pitchX: nextPitchX };
-    setOrientation(nextOrientation);
-    engineRef.current?.setOrientation(nextRollZ, nextPitchX);
-  };
-
-  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (isDragging) {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
+  const handleChamberPointerDown = useCallback(
+    (e: THREE.Event & { stopPropagation: () => void; clientX?: number; clientY?: number }) => {
+      if (!canRotateBox) return;
+      e.stopPropagation();
+      isDraggingBoxRef.current = true;
+      if (controlsRef.current) {
+        controlsRef.current.enabled = false;
       }
-      setIsDragging(false);
-      dragStartRef.current = null;
-    }
-  };
+      const current = engine.getOrientation();
+      dragStartRef.current = {
+        x: e.clientX ?? 0,
+        y: e.clientY ?? 0,
+        rollZ: current.rollZ,
+        pitchX: current.pitchX,
+      };
+      // Cancelar animación de nivelación al rotar manualmente (B7)
+      engine.setOrientation(current.rollZ, current.pitchX);
+    },
+    [canRotateBox, engine]
+  );
 
-  const handleLevelBox = () => {
-    const resetOrientation = { rollZ: 0, pitchX: 0 };
-    setOrientation(resetOrientation);
-    engineRef.current?.setOrientation(0, 0);
-  };
+  useEffect(() => {
+    const onPointerMove = (ev: PointerEvent) => {
+      if (!isDraggingBoxRef.current) return;
+      const dx = ev.clientX - dragStartRef.current.x;
+      const dy = ev.clientY - dragStartRef.current.y;
+      const sensitivity = 0.0075;
+      const nextRoll = dragStartRef.current.rollZ - dx * sensitivity;
+      const nextPitch = dragStartRef.current.pitchX + dy * sensitivity;
+      engine.setOrientation(nextRoll, nextPitch);
+    };
 
-  const handleFullReset = () => {
-    handleLevelBox();
-    setIsZoomedIn(false);
-    setIsHoveringBox(false);
-    prevMaterialIdRef.current = NO_MATERIAL.id;
-    engineRef.current?.setMaterial(NO_MATERIAL, false);
-    onReset();
-  };
+    const onPointerUp = () => {
+      if (!isDraggingBoxRef.current) return;
+      isDraggingBoxRef.current = false;
+      if (controlsRef.current) {
+        controlsRef.current.enabled = true;
+      }
+    };
 
-  const hasMaterial = material.id !== NO_MATERIAL.id;
-  const title = hasMaterial ? `Visualización 3D: ${material.label}` : 'Visualización 3D';
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+    };
+  }, [engine]);
 
-  const cursorClass = !isZoomedIn
-    ? isHoveringBox
-      ? 'cursor-pointer'
-      : 'cursor-default'
-    : canRotateBox
-      ? isDragging
-        ? 'cursor-grabbing'
-        : 'cursor-grab'
-      : 'cursor-default';
-
-  const isTilted = Math.abs(orientation.rollZ) > 0.01 || Math.abs(orientation.pitchX) > 0.01;
-  const isNanoLensActive = isZoomedIn && viewMode === 'nano';
+  const rollDeg = Math.round((orientation.rollZ * 180) / Math.PI);
+  const pitchDeg = Math.round((orientation.pitchX * 180) / Math.PI);
 
   return (
-    <section className="flex h-full min-h-[480px] flex-col rounded-3xl border border-ink-100 bg-white p-6 shadow-sm lg:min-h-0">
-      <header className="flex flex-wrap items-center justify-between gap-3 pb-5">
-        <h2 className="text-lg font-semibold text-ink-900">{title}</h2>
-        <div className="flex items-center gap-5">
-          <dl className="flex items-center gap-4 text-sm tabular-nums text-ink-900">
-            <div className="flex items-baseline gap-1.5">
-              <dt className="font-medium text-gray-500">T</dt>
-              <dd className="font-semibold">{temperatureLabel}</dd>
-            </div>
-            <div className="flex items-baseline gap-1.5">
-              <dt className="font-medium text-gray-500">P</dt>
-              <dd className="font-semibold">{pressureLabel}</dd>
-            </div>
-          </dl>
-          <button
-            type="button"
-            onClick={handleFullReset}
-            aria-label="Reiniciar simulación"
-            title="Reiniciar simulación"
-            className="rounded-full p-2 text-gray-600 transition-colors duration-200 hover:bg-ink-50 hover:text-ink-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink-400"
-          >
-            <RotateCcw className="h-4 w-4" aria-hidden="true" />
-          </button>
-        </div>
-      </header>
-
-      <div
-        id="simulation-canvas"
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
-        className={`relative flex flex-1 select-none flex-col items-center justify-center overflow-hidden rounded-2xl border border-slate-800 bg-[#070a11] ${cursorClass}`}
+    <div className="relative h-full w-full min-h-[460px] select-none overflow-hidden rounded-2xl border border-slate-800/80 bg-[#050810] shadow-inner">
+      <Canvas
+        shadows
+        dpr={[1, 2]}
+        camera={{
+          position: [FAR_CAMERA_POS.x, FAR_CAMERA_POS.y, FAR_CAMERA_POS.z],
+          fov: 40,
+          near: 0.1,
+          far: 45,
+        }}
+        gl={{ antialias: true, powerPreference: 'high-performance' }}
       >
-        <Suspense fallback={<div className="text-sm font-medium text-slate-400">Cargando laboratorio 3D...</div>}>
-          <Canvas shadows dpr={[1, 2]} className="h-full w-full">
-            <SceneController
-              engine={engineRef.current}
-              material={material}
-              viewMode={viewMode}
-              isZoomedIn={isZoomedIn}
-              temperatureC={temperatureC}
-              orientation={orientation}
-              onBoxClick={() => setIsZoomedIn(true)}
-              onBoxHoverChange={setIsHoveringBox}
-              onTelemetrySample={setTelemetry}
-            />
-          </Canvas>
-        </Suspense>
+        <color attach="background" args={['#050810']} />
+        <ambientLight intensity={0.28} />
+        <directionalLight position={[2.5, 4.5, 3.5]} intensity={0.85} castShadow />
+        <pointLight position={[-2.5, -1.8, -2.5]} intensity={0.25} />
 
-        {/* Lente óptica animada, blur exterior y leyenda nítida en escala nanoscópica */}
-        <NanoLensOverlay
-          active={isNanoLensActive}
-          material={material}
-          telemetry={telemetry}
+        <OverheadLamp isZoomedIn={isZoomedIn} />
+
+        <SceneController
+          engine={engine}
+          viewMode={viewMode}
+          isZoomedIn={isZoomedIn}
+          zoomTargetRef={zoomTargetRef}
+          controlsRef={controlsRef}
+          onTelemetrySample={setTelemetry}
+          onZoomLocked={handleZoomLocked}
+          onOrientationChange={handleOrientationSync}
         />
 
-        {/* Indicador de interacción en vista lejana */}
-        {!isZoomedIn && (
-          <div className="pointer-events-none absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-slate-700/70 bg-slate-900/85 px-4 py-2 text-xs font-medium text-slate-200 backdrop-blur-sm">
-            <Eye className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
-            <span>Haz clic en la caja o selecciona un compuesto para acercar el visor</span>
-          </div>
-        )}
+        <group
+          rotation={[orientation.pitchX, 0, orientation.rollZ]}
+          onPointerDown={handleChamberPointerDown}
+        >
+          <LaboratoryBox
+            isZoomedIn={isZoomedIn}
+            targetTempC={temperatureC}
+            onBoxClick={triggerZoomIn}
+            onBoxHoverChange={setIsBoxHovered}
+          />
 
-        {/* Aviso de cámara vacía una vez acercado sin compuesto seleccionado */}
-        {isZoomedIn && !hasMaterial && !isNanoLensActive && (
-          <div className="pointer-events-none absolute top-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-slate-700/70 bg-slate-900/80 px-3.5 py-1.5 text-xs font-medium text-slate-300 backdrop-blur-sm">
-            <Box className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
-            <span>Cámara con aire · Elige un compuesto en el panel</span>
-          </div>
-        )}
+          {viewMode === 'macro' ? (
+            <MacroScene engine={engine} />
+          ) : (
+            <NanoScene engine={engine} />
+          )}
+        </group>
 
-        {/* Telemetría de inclinación */}
-        {isZoomedIn && (
-          <div className="absolute bottom-3 left-3 z-20 flex items-center gap-2 rounded-full border border-slate-700/70 bg-slate-900/90 px-3 py-1.5 text-xs tabular-nums text-slate-200 backdrop-blur-sm">
-            <Compass className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-            <span>
-              Inclinación: X {radToDeg(orientation.pitchX)}° · Z {radToDeg(orientation.rollZ)}°
-            </span>
-            {viewMode === 'nano' ? (
-              <span className="ml-1 rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-amber-300">
-                Fija en escala nano
-              </span>
-            ) : (
-              isTilted && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleLevelBox();
-                  }}
-                  className="ml-1 rounded-full bg-slate-700/80 px-2 py-0.5 text-[11px] font-medium text-slate-100 transition hover:bg-slate-600"
-                >
-                  Nivelar
-                </button>
-              )
-            )}
-          </div>
+        <OrbitControls
+          ref={controlsRef}
+          enablePan={false}
+          minDistance={ZOOMED_MIN_DISTANCE}
+          maxDistance={isZoomedIn ? ZOOMED_MAX_DISTANCE : 6.2}
+          enableRotate={viewMode === 'macro'}
+          onStart={() => {
+            if (isZoomedIn) {
+              zoomTargetRef.current = null;
+            }
+          }}
+        />
+      </Canvas>
+
+      {/* HUD superior izquierdo: lectura de condiciones y botón de vaciado */}
+      <div className="pointer-events-none absolute top-3 left-3 z-20 flex flex-wrap items-center gap-2">
+        <div className="rounded-xl border border-slate-700/75 bg-slate-950/80 px-3 py-1.5 text-xs text-slate-200 backdrop-blur-md">
+          <span className="font-semibold text-slate-100">{material.name}</span>
+          <span className="mx-1.5 text-slate-500">·</span>
+          <span className="font-mono text-sky-300">{temperatureLabel}</span>
+          <span className="mx-1.5 text-slate-500">·</span>
+          <span className="font-mono text-amber-300">{pressureLabel}</span>
+        </div>
+
+        {material.id !== NO_MATERIAL.id && (
+          <button
+            type="button"
+            onClick={onReset}
+            className="pointer-events-auto rounded-xl border border-slate-700/80 bg-slate-900/85 px-2.5 py-1.5 text-xs font-medium text-slate-200 backdrop-blur-md transition hover:border-rose-400/60 hover:text-rose-200"
+          >
+            Vaciar cámara
+          </button>
         )}
       </div>
-    </section>
+
+      {/* Superposición óptica de vista nano */}
+      <NanoLensOverlay
+        active={viewMode === 'nano'}
+        material={material}
+        telemetry={telemetry}
+      />
+
+      {/* B7: Controles de inclinación y botón Nivelar */}
+      <div className="pointer-events-auto absolute bottom-4 left-4 z-30 flex items-center gap-2 rounded-lg border border-slate-700/70 bg-slate-950/85 px-3 py-1.5 text-xs text-slate-200 backdrop-blur-sm">
+        <span className="font-mono text-[11px] text-slate-400">
+          X: {pitchDeg}° · Z: {rollDeg}°
+        </span>
+        <button
+          type="button"
+          onClick={handleLevel}
+          disabled={!canLevel}
+          title={
+            !canRotateBox
+              ? 'Nivelar disponible solo en vista cercana macro'
+              : 'Restaurar inclinación de la caja a 0°'
+          }
+          className="rounded border border-slate-600/80 bg-slate-800/90 px-2.5 py-1 font-medium text-slate-100 transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          Nivelar
+        </button>
+      </div>
+
+      {/* B6: Botón de pausa/reproducción estilo YouTube en esquina inferior derecha */}
+      <button
+        type="button"
+        onClick={handleTogglePause}
+        aria-label={isPaused ? 'Reanudar simulación' : 'Pausar simulación'}
+        aria-pressed={isPaused}
+        title={isPaused ? 'Reanudar' : 'Pausar'}
+        className="pointer-events-auto absolute bottom-4 right-4 z-30 flex h-10 w-10 items-center justify-center rounded-full border border-slate-600/80 bg-slate-950/90 text-slate-100 shadow-lg backdrop-blur-sm transition hover:border-sky-400/70 hover:bg-slate-900 active:scale-95"
+      >
+        {isPaused ? (
+          <svg
+            viewBox="0 0 24 24"
+            className="h-5 w-5 translate-x-[1px] fill-current"
+            aria-hidden="true"
+          >
+            <path d="M8 5v14l11-7z" />
+          </svg>
+        ) : (
+          <svg
+            viewBox="0 0 24 24"
+            className="h-5 w-5 fill-current"
+            aria-hidden="true"
+          >
+            <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />
+          </svg>
+        )}
+      </button>
+    </div>
   );
 }
+
+export default SimulationCanvas;

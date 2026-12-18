@@ -12,6 +12,7 @@ import type {
   WallAdhesionTrace,
 } from '@/types/lab';
 import type { ParcelSolver } from './ParcelSolver';
+import { SimulationClock, type SimulationClockSnapshot } from './SimulationClock';
 import {
   AIR_MOLECULE_COUNT,
   BOX_HALF_SIZE,
@@ -36,11 +37,6 @@ interface MutableSolverContext {
   bounds: PhaseBoundariesC;
 }
 
-/**
- * Fachada orquestadora del motor físico compartido entre las vistas macroscópica y nanoscópica.
- * Conserva exactamente la API pública y las referencias de buffers para las escenas 3D,
- * delegando cada responsabilidad física a su módulo correspondiente.
- */
 export class MatterSimulationEngine {
   public readonly posX: Float32Array;
   public readonly posY: Float32Array;
@@ -84,8 +80,6 @@ export class MatterSimulationEngine {
   private readonly qualityTelemetryModule: QualityTelemetryModule;
   private readonly solverContext: MutableSolverContext;
 
-  private accumulator = 0;
-
   constructor(rng: RngFn = Math.random) {
     this.state = createSimulationState(rng);
 
@@ -127,12 +121,36 @@ export class MatterSimulationEngine {
     this.qualityTelemetryModule = new QualityTelemetryModule(this.state, rng);
 
     this.solverContext = {
-      airDensity: computeAirDensityKgM3(this.state.targetTempC, this.state.pressurePa),
+      airDensity: computeAirDensityKgM3(this.state.airTempC, this.state.pressurePa),
       bounds: getPhaseBoundariesC(NO_MATERIAL, 1),
     };
 
     this.airMoleculesModule.init();
     this.orientationGravityModule.updateGravityVector();
+  }
+
+  public getClock(): SimulationClock {
+    return this.state.clock;
+  }
+
+  public getClockSnapshot(): SimulationClockSnapshot {
+    return this.state.clock.getSnapshot();
+  }
+
+  public getSimulationTime(): number {
+    return this.state.clock.elapsedSeconds;
+  }
+
+  public setTimeScale(scale: number): void {
+    this.state.clock.setTimeScale(scale);
+  }
+
+  public getTimeScale(): number {
+    return this.state.clock.timeScale;
+  }
+
+  public get airTempC(): number {
+    return this.state.airTempC;
   }
 
   public get solidCenterX(): number {
@@ -206,11 +224,28 @@ export class MatterSimulationEngine {
   }
 
   public setOrientation(rollZ: number, pitchX: number): void {
-    this.orientationGravityModule.setOrientation(rollZ, pitchX);
+    this.orientationGravityModule.setOrientation(rollZ, pitchX, true);
   }
 
   public getOrientation(): BoxOrientation {
     return this.orientationGravityModule.getOrientation();
+  }
+
+  public levelOrientation(): void {
+    this.orientationGravityModule.startLeveling();
+  }
+
+  public isLeveling(): boolean {
+    return this.orientationGravityModule.isLeveling();
+  }
+
+  public setPaused(paused: boolean): void {
+    this.state.isPaused = paused;
+    this.state.clock.setPaused(paused);
+  }
+
+  public isPaused(): boolean {
+    return this.state.isPaused;
   }
 
   public setConditions(tempC: number, pressurePa: number): void {
@@ -240,20 +275,18 @@ export class MatterSimulationEngine {
 
   public step(deltaSeconds: number): void {
     const clampedDelta = Math.min(0.05, Math.max(0, deltaSeconds));
-    const fixedDt = 1 / 60;
-    this.accumulator += clampedDelta;
 
-    let steps = 0;
-    while (this.accumulator >= fixedDt && steps < 3) {
-      this.integrateStep(fixedDt);
-      this.accumulator -= fixedDt;
-      steps++;
-    }
+    // La animación suave de nivelación opera incluso si la simulación está en pausa
+    this.orientationGravityModule.stepLeveling(clampedDelta);
+
+    this.state.clock.advance(clampedDelta, () => {
+      this.integrateStep();
+    });
   }
 
-  private integrateStep(dt: number): void {
-    // 1. Cinética e ionización del aire antes de evaluar colisiones gas-aire
-    this.airMoleculesModule.step(dt);
+  private integrateStep(): void {
+    // 1. Cinética, temperatura gradual e ionización del aire consumiendo state.clock
+    this.airMoleculesModule.step();
 
     if (this.state.material.id === NO_MATERIAL.id || !this.state.material.properties) {
       return;
@@ -262,27 +295,27 @@ export class MatterSimulationEngine {
     const count = this.state.activeCount;
     const pressureAtm = this.state.pressurePa / ATM_IN_PA;
     const bounds = getPhaseBoundariesC(this.state.material, pressureAtm);
-    const airDensity = computeAirDensityKgM3(this.state.targetTempC, this.state.pressurePa);
+    const airDensity = computeAirDensityKgM3(this.state.airTempC, this.state.pressurePa);
 
-    // 2. Reconstruir tabla espacial una vez por subpaso antes de termodinámica y mecánica
+    // 2. Reconstruir tabla espacial una vez por subpaso
     this.state.grid.clear();
     for (let i = 0; i < count; i++) {
       this.state.grid.insert(i, this.state.posX[i], this.state.posY[i], this.state.posZ[i]);
     }
 
     // 3. Transferencia de calor, cambio de fase continuo (phi), disociación e ionización
-    this.parcelThermodynamicsModule.step(dt, bounds, pressureAtm);
+    this.parcelThermodynamicsModule.step(bounds, pressureAtm);
 
-    // 4. Dinámica rígida del cuerpo sólido (requiere phaseValue actualizado y actualiza solidCenter antes de red cristalina)
-    this.solidMacroBodyModule.step(dt);
+    // 4. Dinámica rígida del cuerpo sólido
+    this.solidMacroBodyModule.step();
 
-    // 5. Mecánica de parcelas por régimen (sólido / líquido / gas-plasma) y colisiones
+    // 5. Mecánica de parcelas por régimen (sólido / líquido / gas-plasma)
     this.solverContext.airDensity = airDensity;
     this.solverContext.bounds = bounds;
-    this.parcelSolver.step(this.state, this.solverContext, dt);
+    this.parcelSolver.step(this.state, this.solverContext, this.state.clock.deltaSeconds);
 
-    // 6. Enfriamiento y cristalización de marcas líquidas adheridas a paredes
-    this.wallTracesModule.step(dt);
+    // 6. Enfriamiento, cristalización y evaporación de marcas líquidas adheridas a paredes
+    this.wallTracesModule.step();
   }
 
   public getTelemetry(): SimulationTelemetry {
